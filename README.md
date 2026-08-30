@@ -1,4 +1,6 @@
-# restic-linux-backup
+# Linux Time Machine Backup Tool
+
+[![CI](https://github.com/rocket6317/linux-time-machine-backup-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/rocket6317/linux-time-machine-backup-tool/actions/workflows/ci.yml)
 
 `restic-linux-backup` is a conservative system backup runner for Linux. It
 backs up local filesystems directly to any repository supported by
@@ -56,8 +58,8 @@ sudo apt install restic rclone jq curl gzip util-linux
 ## Install from source
 
 ```bash
-git clone https://github.com/rocket6317/restic-linux-backup.git
-cd restic-linux-backup
+git clone https://github.com/rocket6317/linux-time-machine-backup-tool.git
+cd linux-time-machine-backup-tool
 sudo ./install.sh
 ```
 
