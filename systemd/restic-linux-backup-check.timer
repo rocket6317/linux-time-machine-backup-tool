@@ -1,0 +1,12 @@
+[Unit]
+Description=Monthly restic repository integrity check timer
+
+[Timer]
+OnCalendar=Sun *-*-01..07 08:00:00
+Persistent=true
+AccuracySec=5min
+RandomizedDelaySec=15min
+Unit=restic-linux-backup-check.service
+
+[Install]
+WantedBy=timers.target

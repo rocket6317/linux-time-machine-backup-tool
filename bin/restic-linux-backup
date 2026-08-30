@@ -1,0 +1,448 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+umask 077
+
+readonly PROGRAM="restic-linux-backup"
+readonly PROGRAM_VERSION="0.1.0"
+readonly CONFIG_FILE="${RLB_CONFIG_FILE:-/etc/restic-linux-backup/config}"
+MODE="${1:-backup}"
+START_EPOCH="$(date +%s)"
+LOG_FILE=""
+DUMP_DIR=""
+SUCCESS_NOTIFIED=0
+TEMP_PATHS=()
+
+die() { printf 'ERROR: %s\n' "$*" >&2; return 1; }
+
+print_help() {
+    cat <<EOF
+$PROGRAM $PROGRAM_VERSION
+
+Usage: $PROGRAM {backup|check|preflight|validate|--version|--help}
+
+  backup      create a snapshot, apply retention, and run initial restore test
+  check       check metadata and the next rotating repository data subset
+  preflight   verify repository access and execute/verify dump hooks
+  validate    validate local configuration, paths, permissions, and hooks
+EOF
+}
+
+validate_protected_file() {
+    local path="$1" description="$2" mode owner
+    [[ -r "$path" ]] || die "$description is unreadable: $path"
+    [[ "${RLB_TESTING:-0}" == 1 ]] && return 0
+    mode="$(stat -c '%a' "$path")"
+    owner="$(stat -c '%U:%G' "$path")"
+    [[ "$owner" == root:root ]] || die "$description must be owned by root:root: $path"
+    (( (8#$mode & 8#077) == 0 )) || die "$description must not be accessible by group/others: $path"
+}
+
+load_config() {
+    [[ $EUID -eq 0 || "${RLB_TESTING:-0}" == 1 ]] || die "must run as root"
+    [[ -r "$CONFIG_FILE" ]] || die "configuration is unreadable: $CONFIG_FILE"
+
+    if [[ "${RLB_TESTING:-0}" != 1 ]]; then
+        local mode owner
+        mode="$(stat -c '%a' "$CONFIG_FILE")"
+        owner="$(stat -c '%U:%G' "$CONFIG_FILE")"
+        [[ "$owner" == root:root ]] || die "configuration must be owned by root:root"
+        (( (8#$mode & 8#022) == 0 )) || die "configuration must not be group/world writable"
+    fi
+
+    # This is an administrator-authored root-only shell configuration.
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+
+    : "${RESTIC_REPOSITORY:?set RESTIC_REPOSITORY in $CONFIG_FILE}"
+    : "${RESTIC_PASSWORD_FILE:?set RESTIC_PASSWORD_FILE in $CONFIG_FILE}"
+
+    BACKUP_PATHS_FILE="${BACKUP_PATHS_FILE:-/etc/restic-linux-backup/paths}"
+    EXCLUDE_FILE="${EXCLUDE_FILE:-/etc/restic-linux-backup/excludes}"
+    HOOK_DIR="${HOOK_DIR:-/etc/restic-linux-backup/hooks.d}"
+    STATE_DIR="${STATE_DIR:-/var/lib/restic-linux-backup}"
+    LOG_DIR="${LOG_DIR:-/var/log/restic-linux-backup}"
+    RUNTIME_DIR="${RUNTIME_DIR:-/run/restic-linux-backup}"
+    LOCK_FILE="${LOCK_FILE:-/run/lock/restic-linux-backup.lock}"
+    BACKUP_HOST="${BACKUP_HOST:-$(hostname -s)}"
+    BACKUP_TAG="${BACKUP_TAG:-system}"
+    KEEP_DAILY="${KEEP_DAILY:-7}"
+    KEEP_WEEKLY="${KEEP_WEEKLY:-4}"
+    KEEP_MONTHLY="${KEEP_MONTHLY:-12}"
+    CHECK_SUBSETS="${CHECK_SUBSETS:-20}"
+    RESTORE_TEST_PATH="${RESTORE_TEST_PATH:-/etc/hostname}"
+    TRANSPORT_CHECK_TARGET="${TRANSPORT_CHECK_TARGET:-}"
+    NOTIFY_PROVIDER="${NOTIFY_PROVIDER:-none}"
+    NTFY_ENV_FILE="${NTFY_ENV_FILE:-}"
+    MONITOR_DOCKER="${MONITOR_DOCKER:-auto}"
+    REQUIRE_DUMPS="${REQUIRE_DUMPS:-false}"
+    MAX_UNIT_WAIT_SECONDS="${MAX_UNIT_WAIT_SECONDS:-21600}"
+
+    declare -p RESTIC_EXTRA_BACKUP_ARGS >/dev/null 2>&1 || RESTIC_EXTRA_BACKUP_ARGS=()
+    declare -p WAIT_FOR_UNITS >/dev/null 2>&1 || WAIT_FOR_UNITS=()
+    [[ "$(declare -p RESTIC_EXTRA_BACKUP_ARGS 2>/dev/null)" == "declare -a"* ]] || die "RESTIC_EXTRA_BACKUP_ARGS must be a Bash array"
+    [[ "$(declare -p WAIT_FOR_UNITS 2>/dev/null)" == "declare -a"* ]] || die "WAIT_FOR_UNITS must be a Bash array"
+
+    [[ "$KEEP_DAILY" =~ ^[0-9]+$ && "$KEEP_WEEKLY" =~ ^[0-9]+$ && "$KEEP_MONTHLY" =~ ^[0-9]+$ ]] || die "retention values must be non-negative integers"
+    [[ "$CHECK_SUBSETS" =~ ^[0-9]+$ && $CHECK_SUBSETS -ge 1 ]] || die "CHECK_SUBSETS must be a positive integer"
+    [[ "$MAX_UNIT_WAIT_SECONDS" =~ ^[0-9]+$ ]] || die "MAX_UNIT_WAIT_SECONDS must be a non-negative integer"
+    [[ "$MONITOR_DOCKER" =~ ^(auto|true|false)$ ]] || die "MONITOR_DOCKER must be auto, true, or false"
+    [[ "$REQUIRE_DUMPS" =~ ^(true|false)$ ]] || die "REQUIRE_DUMPS must be true or false"
+    [[ "$NOTIFY_PROVIDER" =~ ^(none|ntfy)$ ]] || die "NOTIFY_PROVIDER must be none or ntfy"
+
+    export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
+    [[ -n "${RCLONE_CONFIG:-}" ]] && export RCLONE_CONFIG
+    export HOME="${BACKUP_HOME:-/root}"
+}
+
+require_runtime() {
+    local command
+    for command in restic gzip awk jq curl flock numfmt systemctl stat sha256sum; do
+        command -v "$command" >/dev/null || die "required command missing: $command"
+    done
+    validate_protected_file "$RESTIC_PASSWORD_FILE" "restic password file"
+    validate_protected_file "$BACKUP_PATHS_FILE" "backup paths file"
+    validate_protected_file "$EXCLUDE_FILE" "exclude file"
+    [[ -z "${RCLONE_CONFIG:-}" ]] || validate_protected_file "$RCLONE_CONFIG" "rclone configuration"
+    [[ "$NOTIFY_PROVIDER" != ntfy || -z "$NTFY_ENV_FILE" ]] || validate_protected_file "$NTFY_ENV_FILE" "ntfy environment file"
+}
+
+human_bytes() {
+    numfmt --to=iec-i --suffix=B "${1:-0}" 2>/dev/null || printf '%s B' "${1:-0}"
+}
+
+duration_text() {
+    local seconds=$(( $(date +%s) - START_EPOCH ))
+    printf '%02dh:%02dm:%02ds' "$((seconds / 3600))" "$(((seconds % 3600) / 60))" "$((seconds % 60))"
+}
+
+filter_restic_json() {
+    local summary_file="$1"
+    awk -v summary_file="$summary_file" '
+        /"message_type":"summary"/ {
+            print > summary_file; print; fflush(); next
+        }
+        /"message_type":"status"/ {
+            now = systime()
+            if (now - last_status >= 60) {
+                print; fflush(); last_status = now
+            }
+            next
+        }
+        { print; fflush() }
+    '
+}
+
+notify() {
+    local priority="$1" title="$2" message="$3" tags="$4"
+    [[ "$NOTIFY_PROVIDER" == ntfy ]] || return 0
+    [[ -n "$NTFY_ENV_FILE" && -r "$NTFY_ENV_FILE" ]] || {
+        printf 'WARNING: ntfy environment file is unavailable; notification skipped.\n'
+        return 0
+    }
+
+    set +u
+    # shellcheck disable=SC1090
+    source "$NTFY_ENV_FILE"
+    set -u
+    if [[ -z "${NTFY_URL:-}" || -z "${NTFY_TOPIC:-}" || \
+          -z "${NTFY_PUBLISHER_USER:-}" || -z "${NTFY_PUBLISHER_PASSWORD:-}" ]]; then
+        printf 'WARNING: ntfy variables are incomplete; notification skipped.\n'
+        return 0
+    fi
+
+    local curl_user curl_password
+    curl_user="${NTFY_PUBLISHER_USER//\\/\\\\}"
+    curl_user="${curl_user//\"/\\\"}"
+    curl_password="${NTFY_PUBLISHER_PASSWORD//\\/\\\\}"
+    curl_password="${curl_password//\"/\\\"}"
+    printf 'user = "%s:%s"\n' "$curl_user" "$curl_password" | \
+        curl --config - --silent --show-error --fail --output /dev/null \
+        --header "Title: $title" --header "Priority: $priority" \
+        --header "Tags: $tags" --data-binary "$message" \
+        "${NTFY_URL%/}/$NTFY_TOPIC" || \
+        printf 'WARNING: ntfy delivery failed.\n'
+}
+
+auth_failure_hint() {
+    local source_file="$1"
+    grep -Eqi 'reauth|authentication|not authenticated|unauthorized|forbidden|trust|2.factor|invalid.*session|401|403' "$source_file" 2>/dev/null
+}
+
+cleanup() {
+    local temporary
+    if [[ -n "$DUMP_DIR" && "$DUMP_DIR" == "$STATE_DIR"/dumps.* && -d "$DUMP_DIR" ]]; then
+        rm -rf -- "$DUMP_DIR"
+    fi
+    for temporary in "${TEMP_PATHS[@]}"; do
+        if [[ -n "$temporary" && "$temporary" == "$RUNTIME_DIR"/* ]]; then
+            rm -rf -- "$temporary"
+        fi
+    done
+}
+
+repository_key() {
+    printf '%s\0%s\0%s' "$RESTIC_REPOSITORY" "$BACKUP_HOST" "$BACKUP_TAG" | sha256sum | awk '{print substr($1, 1, 16)}'
+}
+
+on_exit() {
+    local rc=$?
+    trap - EXIT
+    cleanup
+    if (( rc != 0 && SUCCESS_NOTIFIED == 0 )); then
+        local hint="See $LOG_FILE and the systemd journal."
+        auth_failure_hint "$LOG_FILE" && hint="Authentication or remote trust may have expired. Renew the transport credentials, run preflight, then retry. See $LOG_FILE."
+        notify 5 "$BACKUP_HOST backup FAILED" \
+            "Mode: $MODE; duration: $(duration_text). $hint" "rotating_light,cloud"
+    fi
+    exit "$rc"
+}
+
+read_backup_paths() {
+    BACKUP_PATHS=()
+    while IFS= read -r path || [[ -n "$path" ]]; do
+        [[ -z "$path" || "$path" =~ ^[[:space:]]*# ]] && continue
+        [[ "$path" == /* ]] || die "backup path must be absolute: $path"
+        [[ -e "$path" ]] || die "backup path does not exist: $path"
+        BACKUP_PATHS+=("$path")
+    done <"$BACKUP_PATHS_FILE"
+    ((${#BACKUP_PATHS[@]} > 0)) || die "no backup paths configured"
+
+    local source state_covered=false
+    for source in "${BACKUP_PATHS[@]}"; do
+        if [[ "$source" == / || "$STATE_DIR" == "$source" || "$STATE_DIR" == "$source"/* ]]; then
+            state_covered=true
+            break
+        fi
+    done
+    [[ "$state_covered" == true ]] || die "STATE_DIR ($STATE_DIR) must be inside a configured backup path so temporary dumps enter the snapshot"
+
+    local restore_covered=false
+    for source in "${BACKUP_PATHS[@]}"; do
+        if [[ "$source" == / || "$RESTORE_TEST_PATH" == "$source" || "$RESTORE_TEST_PATH" == "$source"/* ]]; then
+            restore_covered=true
+            break
+        fi
+    done
+    [[ "$restore_covered" == true ]] || die "RESTORE_TEST_PATH ($RESTORE_TEST_PATH) is outside the configured backup paths"
+}
+
+run_hooks() {
+    local phase="$1" hook count=0
+    [[ -d "$HOOK_DIR" ]] || return 0
+    while IFS= read -r -d '' hook; do
+        if [[ "${RLB_TESTING:-0}" != 1 ]]; then
+            [[ "$(stat -c '%U:%G' "$hook")" == root:root ]] || die "hook is not root-owned: $hook"
+            (( (8#$(stat -c '%a' "$hook") & 8#022) == 0 )) || die "hook is group/world writable: $hook"
+        fi
+        printf 'Running %s hook: %s\n' "$phase" "$(basename "$hook")"
+        RLB_HOOK_PHASE="$phase" RLB_DUMP_DIR="$DUMP_DIR" "$hook"
+        ((count += 1))
+    done < <(find "$HOOK_DIR" -maxdepth 1 -type f -perm /111 -print0 | sort -z)
+    printf 'Completed %s executable hook(s) for phase %s.\n' "$count" "$phase"
+}
+
+validate_hooks() {
+    local hook
+    [[ -d "$HOOK_DIR" ]] || return 0
+    if [[ "${RLB_TESTING:-0}" != 1 ]]; then
+        [[ "$(stat -c '%U:%G' "$HOOK_DIR")" == root:root ]] || die "hook directory must be root-owned: $HOOK_DIR"
+        (( (8#$(stat -c '%a' "$HOOK_DIR") & 8#022) == 0 )) || die "hook directory is group/world writable: $HOOK_DIR"
+    fi
+    while IFS= read -r -d '' hook; do
+        bash -n "$hook"
+        if [[ "${RLB_TESTING:-0}" != 1 ]]; then
+            [[ "$(stat -c '%U:%G' "$hook")" == root:root ]] || die "hook is not root-owned: $hook"
+            (( (8#$(stat -c '%a' "$hook") & 8#022) == 0 )) || die "hook is group/world writable: $hook"
+        fi
+    done < <(find "$HOOK_DIR" -maxdepth 1 -type f -perm /111 -print0 | sort -z)
+}
+
+create_and_verify_dumps() {
+    DUMP_DIR="$(mktemp -d "$STATE_DIR/dumps.XXXXXX")"
+    export RLB_DUMP_DIR="$DUMP_DIR"
+    run_hooks pre-backup
+
+    local dump_count=0 dump
+    while IFS= read -r -d '' dump; do
+        gzip -t "$dump"
+        ((dump_count += 1))
+    done < <(find "$DUMP_DIR" -type f -name '*.gz' -print0)
+    if [[ "$REQUIRE_DUMPS" == true && $dump_count -eq 0 ]]; then
+        die "REQUIRE_DUMPS=true but hooks produced no gzip files"
+    fi
+    printf 'Verified %s gzip dump(s), total size %s.\n' "$dump_count" "$(du -sh "$DUMP_DIR" | awk '{print $1}')"
+}
+
+transport_preflight() {
+    if [[ -n "$TRANSPORT_CHECK_TARGET" ]]; then
+        command -v rclone >/dev/null || die "rclone is required for TRANSPORT_CHECK_TARGET"
+        local error_file
+        error_file="$(mktemp "$RUNTIME_DIR/transport-error.XXXXXX")"
+        TEMP_PATHS+=("$error_file")
+        printf 'Checking rclone transport target...\n'
+        if ! rclone lsf "$TRANSPORT_CHECK_TARGET" --max-depth 1 >/dev/null 2>"$error_file"; then
+            printf 'ERROR: transport check failed.\n' >&2
+            auth_failure_hint "$error_file" && printf 'ERROR: authentication or remote trust likely needs renewal.\n' >&2
+            sed -n '1,20p' "$error_file" >&2
+            return 1
+        fi
+    fi
+    printf 'Opening and decrypting the restic repository configuration...\n'
+    restic cat config >/dev/null
+}
+
+wait_for_units() {
+    local unit waited=0
+    for unit in "${WAIT_FOR_UNITS[@]}"; do
+        while systemctl is-active --quiet "$unit"; do
+            (( waited == 0 )) && printf 'Waiting for active unit %s to finish...\n' "$unit"
+            (( waited >= MAX_UNIT_WAIT_SECONDS )) && die "timed out waiting for $unit"
+            sleep 30
+            ((waited += 30))
+        done
+    done
+}
+
+record_containers() {
+    if [[ "$MONITOR_DOCKER" == true || ("$MONITOR_DOCKER" == auto && -S /var/run/docker.sock) ]]; then
+        command -v docker >/dev/null && docker ps --format '{{.Names}}' | sort
+    fi
+}
+
+verify_containers() {
+    local before_file="$1" after_file missing
+    [[ -s "$before_file" ]] || return 0
+    after_file="$(mktemp "$RUNTIME_DIR/containers-after.XXXXXX")"
+    TEMP_PATHS+=("$after_file")
+    record_containers >"$after_file"
+    missing="$(comm -23 "$before_file" "$after_file")"
+    [[ -z "$missing" ]] || die "containers stopped during backup: $missing"
+}
+
+run_preflight() {
+    local before_file
+    before_file="$(mktemp "$RUNTIME_DIR/containers-before.XXXXXX")"
+    TEMP_PATHS+=("$before_file")
+    record_containers >"$before_file"
+    transport_preflight
+    create_and_verify_dumps
+    verify_containers "$before_file"
+    notify 3 "$BACKUP_HOST backup preflight passed" \
+        "Repository access and configured hooks passed in $(duration_text)." "white_check_mark,cloud"
+    SUCCESS_NOTIFIED=1
+    printf 'Preflight completed successfully.\n'
+}
+
+run_backup() {
+    local before_file summary_file summary snapshot_id processed added stats repo_size snapshot_count restore_dir validation_marker
+    wait_for_units
+    read_backup_paths
+    before_file="$(mktemp "$RUNTIME_DIR/containers-before.XXXXXX")"
+    summary_file="$(mktemp "$RUNTIME_DIR/restic-summary.XXXXXX")"
+    TEMP_PATHS+=("$before_file" "$summary_file")
+    record_containers >"$before_file"
+    transport_preflight
+    create_and_verify_dumps
+
+    printf 'Starting encrypted restic backup of %s configured path(s)...\n' "${#BACKUP_PATHS[@]}"
+    restic backup --json --one-file-system --exclude-caches \
+        --exclude-file "$EXCLUDE_FILE" --host "$BACKUP_HOST" --tag "$BACKUP_TAG" \
+        "${RESTIC_EXTRA_BACKUP_ARGS[@]}" "${BACKUP_PATHS[@]}" | filter_restic_json "$summary_file"
+
+    summary="$(jq -cs '[.[] | select(.message_type == "summary")][-1]' "$summary_file")"
+    snapshot_id="$(jq -r '.snapshot_id // empty' <<<"$summary")"
+    processed="$(jq -r '.total_bytes_processed // 0' <<<"$summary")"
+    added="$(jq -r '.data_added // 0' <<<"$summary")"
+    [[ -n "$snapshot_id" ]] || die "restic did not return a snapshot ID"
+
+    printf 'Applying retention: %s daily, %s weekly, %s monthly.\n' "$KEEP_DAILY" "$KEEP_WEEKLY" "$KEEP_MONTHLY"
+    restic forget --host "$BACKUP_HOST" --tag "$BACKUP_TAG" --group-by host,tags \
+        --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" \
+        --keep-monthly "$KEEP_MONTHLY" --prune
+
+    validation_marker="$STATE_DIR/initial-validation-$(repository_key)"
+    if [[ ! -e "$validation_marker" ]]; then
+        printf 'Running first-snapshot metadata check...\n'
+        restic check
+        restore_dir="$(mktemp -d "$RUNTIME_DIR/restore-test.XXXXXX")"
+        TEMP_PATHS+=("$restore_dir")
+        printf 'Restoring and verifying %s...\n' "$RESTORE_TEST_PATH"
+        restic restore "$snapshot_id" --target "$restore_dir" --include "$RESTORE_TEST_PATH" --verify
+        cmp -s "$RESTORE_TEST_PATH" "$restore_dir$RESTORE_TEST_PATH" || die "restore comparison failed: $RESTORE_TEST_PATH"
+        rm -rf -- "$restore_dir"
+        touch "$validation_marker"
+    fi
+
+    verify_containers "$before_file"
+    stats="$(restic stats --mode raw-data --json)"
+    repo_size="$(jq -r '.total_size // 0' <<<"$stats")"
+    snapshot_count="$(restic snapshots --host "$BACKUP_HOST" --tag "$BACKUP_TAG" --json | jq 'length')"
+    export RLB_SNAPSHOT_ID="$snapshot_id"
+    run_hooks post-backup
+
+    notify 3 "$BACKUP_HOST backup succeeded" \
+        "Duration: $(duration_text); snapshot: ${snapshot_id:0:12}; processed: $(human_bytes "$processed"); added: $(human_bytes "$added"); repository data: $(human_bytes "$repo_size"); retained snapshots: $snapshot_count." \
+        "white_check_mark,cloud"
+    SUCCESS_NOTIFIED=1
+    printf 'Backup completed: snapshot=%s processed=%s added=%s repository=%s snapshots=%s duration=%s\n' \
+        "${snapshot_id:0:12}" "$(human_bytes "$processed")" "$(human_bytes "$added")" \
+        "$(human_bytes "$repo_size")" "$snapshot_count" "$(duration_text)"
+}
+
+run_check() {
+    local part_file part
+    transport_preflight
+    part_file="$STATE_DIR/next-check-subset-$(repository_key)"
+    part=1
+    [[ -r "$part_file" ]] && read -r part <"$part_file"
+    [[ "$part" =~ ^[0-9]+$ ]] && ((part >= 1 && part <= CHECK_SUBSETS)) || part=1
+    printf 'Checking metadata and repository data subset %s/%s...\n' "$part" "$CHECK_SUBSETS"
+    restic check --read-data-subset="$part/$CHECK_SUBSETS"
+    printf '%s\n' "$((part % CHECK_SUBSETS + 1))" >"$part_file"
+    notify 3 "$BACKUP_HOST integrity check passed" \
+        "Metadata and repository subset $part/$CHECK_SUBSETS passed in $(duration_text)." "white_check_mark,mag"
+    SUCCESS_NOTIFIED=1
+}
+
+run_validate() {
+    read_backup_paths
+    validate_hooks
+    printf 'Configuration is valid: %s source path(s), host=%s, tag=%s.\n' \
+        "${#BACKUP_PATHS[@]}" "$BACKUP_HOST" "$BACKUP_TAG"
+}
+
+main() {
+    case "$MODE" in
+        --help|-h|help) print_help; return 0 ;;
+        --version|-V|version) printf '%s %s\n' "$PROGRAM" "$PROGRAM_VERSION"; return 0 ;;
+    esac
+
+    load_config
+    require_runtime
+    install -d -m 0700 "$STATE_DIR" "$LOG_DIR" "$RUNTIME_DIR"
+    case "$MODE" in
+        backup) LOG_FILE="$LOG_DIR/backup.log" ;;
+        check) LOG_FILE="$LOG_DIR/check.log" ;;
+        preflight) LOG_FILE="$LOG_DIR/preflight.log" ;;
+        validate) LOG_FILE="$LOG_DIR/validate.log" ;;
+        *) die "usage: $PROGRAM {backup|check|preflight|validate|--version|--help}" ;;
+    esac
+
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || die "another backup/check process holds $LOCK_FILE"
+    exec > >(tee -a "$LOG_FILE") 2>&1
+    trap on_exit EXIT
+    printf '\n[%s] %s mode=%s starting\n' "$(date --iso-8601=seconds)" "$PROGRAM" "$MODE"
+
+    case "$MODE" in
+        backup) run_backup ;;
+        check) run_check ;;
+        preflight) run_preflight ;;
+        validate) run_validate ;;
+    esac
+}
+
+if [[ "${RLB_SOURCE_ONLY:-0}" != 1 ]]; then
+    main "$@"
+fi

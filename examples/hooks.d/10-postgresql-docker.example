@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+[[ "${RLB_HOOK_PHASE:-}" == pre-backup ]] || exit 0
+: "${RLB_DUMP_DIR:?RLB_DUMP_DIR is required}"
+
+container="${POSTGRES_CONTAINER:-postgres}"
+stamp="$(date +%Y%m%dT%H%M%S%z)"
+docker exec "$container" sh -c \
+    'exec pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | \
+    gzip -1 >"$RLB_DUMP_DIR/postgresql-$stamp.sql.gz"

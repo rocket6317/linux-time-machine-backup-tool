@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: sudo apt-get update && sudo apt-get install -y restic jq shellcheck
+      - name: ShellCheck
+        run: shellcheck bin/restic-linux-backup install.sh uninstall.sh packaging/build-deb.sh tests/run.sh tests/verify-units.sh examples/hooks.d/*.example
+      - name: Test
+        run: make test
+      - name: Build Debian package
+        run: make deb
+      - name: Inspect Debian package
+        run: dpkg-deb --info restic-linux-backup_*_all.deb

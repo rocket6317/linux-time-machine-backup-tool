@@ -1,0 +1,21 @@
+/proc
+/sys
+/dev
+/run
+/tmp
+/mnt
+/media
+/lost+found
+/swap.img
+/var/tmp
+/var/cache
+/root/.cache
+/home/*/.cache
+/var/lib/systemd/coredump
+
+# Reconstructible container runtime data. Persistent named volumes remain.
+/var/lib/docker/overlay2
+/var/lib/docker/containers/*/*-json.log
+/var/lib/docker/tmp
+/var/lib/docker/buildkit
+/var/lib/containerd

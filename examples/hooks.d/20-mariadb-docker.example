@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+[[ "${RLB_HOOK_PHASE:-}" == pre-backup ]] || exit 0
+: "${RLB_DUMP_DIR:?RLB_DUMP_DIR is required}"
+
+container="${MARIADB_CONTAINER:-mariadb}"
+stamp="$(date +%Y%m%dT%H%M%S%z)"
+docker exec "$container" sh -c \
+    'exec mariadb-dump -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" --single-transaction --quick --routines --triggers "$MYSQL_DATABASE"' | \
+    gzip -1 >"$RLB_DUMP_DIR/mariadb-$stamp.sql.gz"

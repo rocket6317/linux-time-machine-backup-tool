@@ -1,0 +1,39 @@
+# Root-only shell configuration for restic-linux-backup.
+# Do not store repository passwords or cloud credentials in this file.
+
+RESTIC_REPOSITORY="rclone:remote:path/to/repository"
+RESTIC_PASSWORD_FILE="/root/.config/restic/password"
+
+# Required only when using an rclone backend.
+RCLONE_CONFIG="/root/.config/rclone/rclone.conf"
+TRANSPORT_CHECK_TARGET="remote:path/to/repository"
+
+BACKUP_HOST="example-host"
+BACKUP_TAG="system"
+BACKUP_PATHS_FILE="/etc/restic-linux-backup/paths"
+EXCLUDE_FILE="/etc/restic-linux-backup/excludes"
+HOOK_DIR="/etc/restic-linux-backup/hooks.d"
+
+KEEP_DAILY=7
+KEEP_WEEKLY=4
+KEEP_MONTHLY=12
+CHECK_SUBSETS=20
+RESTORE_TEST_PATH="/etc/hostname"
+
+# Space-separated systemd units that must finish before off-site backup starts.
+WAIT_FOR_UNITS=()
+MAX_UNIT_WAIT_SECONDS=21600
+
+# auto, true, or false. When enabled, fail if a container running at the start
+# is no longer running at the end.
+MONITOR_DOCKER=auto
+
+# Set true when enabled hooks must produce at least one .gz dump.
+REQUIRE_DUMPS=false
+
+# Optional restic backup flags without embedded secrets.
+RESTIC_EXTRA_BACKUP_ARGS=()
+
+# Notification provider: none or ntfy.
+NOTIFY_PROVIDER=none
+NTFY_ENV_FILE="/etc/restic-linux-backup/ntfy.env"

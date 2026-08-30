@@ -1,0 +1,32 @@
+name: Release artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y restic jq
+      - name: Validate version tag
+        run: test "v$(cat VERSION)" = "$GITHUB_REF_NAME"
+      - name: Test and build
+        run: |
+          make test
+          make deb
+          git archive --format=tar.gz --prefix="restic-linux-backup-$(cat VERSION)/" -o "restic-linux-backup-$(cat VERSION).tar.gz" HEAD
+          sha256sum *.deb *.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: restic-linux-backup-${{ github.ref_name }}
+          path: |
+            *.deb
+            *.tar.gz
+            SHA256SUMS

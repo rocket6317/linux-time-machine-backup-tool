@@ -1,0 +1,5 @@
+# One absolute source path per line. With --one-file-system, list separate
+# filesystems explicitly (for example /boot and /boot/efi).
+/
+/boot
+/boot/efi

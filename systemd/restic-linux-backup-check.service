@@ -1,0 +1,25 @@
+[Unit]
+Description=Periodic restic repository integrity maintenance
+Documentation=man:restic(1) file:/usr/share/doc/restic-linux-backup/README.md
+Wants=network-online.target
+After=network-online.target restic-linux-backup.service
+ConditionPathExists=/etc/restic-linux-backup/config
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/restic-linux-backup check
+User=root
+Group=root
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=infinity
+KillSignal=SIGINT
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+LockPersonality=true
+RestrictSUIDSGID=true
